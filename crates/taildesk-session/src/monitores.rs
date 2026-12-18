@@ -15,7 +15,8 @@ use std::collections::HashMap;
 use taildesk_keyboard::{Hid, Mods};
 
 use taildesk_proto::control::{
-    CursorPos, DisplayInfo, Msg, Priority, SetPriority, StartVideo, StopVideo, VideoStopped,
+    CursorPos, DisplayInfo, Msg, Priority, SetPriority, StartVideo, StopVideo, VideoStopReason,
+    VideoStopped,
 };
 
 /// Uma aba da faixa de monitores.
@@ -387,23 +388,35 @@ impl UmPorVez {
             && self.trocar(pos.display_id, out)
     }
 
-    /// O host parou o vídeo (monitor removido, portal fechou): volta para o principal.
+    /// O host parou o vídeo de um monitor. `BY_CONTROLLER` só confirma um `StopVideo` nosso e
+    /// não muda nada: ele pode chegar depois que a pessoa já voltou para aquele monitor (trocar
+    /// rápido entre abas), e tratá-lo como queda tirava a aba de uso. Monitor removido ou portal
+    /// fechado deixa de ser liberado; erro do encoder não (a aba continua clicável para tentar de
+    /// novo). Se era o da janela da sessão, ela passa para o principal (ou fica sem monitor).
     pub fn on_video_stopped(&mut self, v: &VideoStopped, out: &mut Vec<Msg>) {
+        let motivo = VideoStopReason::try_from(v.reason).unwrap_or(VideoStopReason::Unspecified);
+        if motivo == VideoStopReason::ByController {
+            return;
+        }
+        let perdeu = matches!(
+            motivo,
+            VideoStopReason::DisplayRemoved
+                | VideoStopReason::PortalClosed
+                | VideoStopReason::NoPermission
+        );
+        if perdeu && let Some(m) = self.monitores.iter_mut().find(|m| m.id == v.display_id) {
+            m.shared = false;
+        }
         if let Some(i) = self.destacados.iter().position(|&d| d == v.display_id) {
             self.destacados.remove(i);
-            if let Some(m) = self.monitores.iter_mut().find(|m| m.id == v.display_id) {
-                m.shared = false;
-            }
             return;
         }
         if self.ativo != Some(v.display_id) {
             return;
         }
         self.ativo = None;
-        if let Some(m) = self.monitores.iter_mut().find(|m| m.id == v.display_id) {
-            m.shared = false;
-        }
-        if let Some(novo) = self.padrao() {
+        // Sem tentar de novo o mesmo monitor que acabou de falhar.
+        if let Some(novo) = self.padrao().filter(|&d| d != v.display_id) {
             self.iniciar(novo, out);
         }
     }
@@ -613,6 +626,52 @@ mod tests {
         let mut u = UmPorVez::new();
         u.atualizar(&[mon(1, 0, true, true)], &mut out);
         assert!(!u.mostrar_abas());
+    }
+
+    fn parou(id: u32, motivo: VideoStopReason) -> VideoStopped {
+        VideoStopped {
+            display_id: id,
+            reason: motivo as i32,
+        }
+    }
+
+    /// Trocar rápido e voltar: a confirmação do `StopVideo` do monitor que já voltou a ser o
+    /// ativo chega depois e não pode tirar a aba de uso (a "seleção sumia").
+    #[test]
+    fn confirmacao_atrasada_do_stop_nao_tira_a_aba() {
+        let (mut u, _) = tres();
+        let mut out = Vec::new();
+        assert!(u.trocar(5, &mut out));
+        assert!(u.trocar(7, &mut out));
+        assert_eq!(out, [stop(7), start(5), stop(5), start(7)]);
+        out.clear();
+        u.on_video_stopped(&parou(7, VideoStopReason::ByController), &mut out);
+        u.on_video_stopped(&parou(5, VideoStopReason::ByController), &mut out);
+        assert!(out.is_empty());
+        assert_eq!(u.ativo(), Some(7));
+        let abas = u.abas();
+        assert!(abas.iter().all(|a| a.display_id == 3 || a.liberado));
+        assert!(abas.iter().any(|a| a.display_id == 7 && a.ativa));
+        // E dá para voltar ao 5.
+        assert!(u.trocar(5, &mut out));
+        assert_eq!(out, [stop(7), start(5)]);
+    }
+
+    /// Erro do encoder: a sessão vai para outro monitor, mas a aba continua clicável.
+    #[test]
+    fn erro_do_encoder_nao_desliga_a_aba() {
+        let (mut u, _) = tres();
+        let mut out = Vec::new();
+        u.trocar(5, &mut out);
+        out.clear();
+        u.on_video_stopped(&parou(5, VideoStopReason::EncoderError), &mut out);
+        assert_eq!(out, [start(7)]);
+        assert_eq!(u.ativo(), Some(7));
+        assert!(u.abas().iter().any(|a| a.display_id == 5 && a.liberado));
+        // O principal falhando não tenta de novo sozinho (sem laço de StartVideo).
+        out.clear();
+        u.on_video_stopped(&parou(7, VideoStopReason::EncoderError), &mut out);
+        assert!(out.iter().all(|m| *m != start(7)));
     }
 
     fn visivel(id: u32) -> Msg {

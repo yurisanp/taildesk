@@ -22,7 +22,7 @@ use taildesk_proto::control::{
     AbsPos, AudioPrefs, AudioProfile, AudioSelected, AudioStopReason, Button, ClientKind, Codec,
     CodecCap, CodecSelected, Control, ErrorCode, Feature, Hello, KeyboardInfo, KeyboardSource,
     MouseButton, MouseMove, Msg, Platform, QualityPrefs, RequestKeyframe, Scroll, SetVideoQuality,
-    StartAudio, StopAudio, mouse_move,
+    StartAudio, StopAudio, VideoStopReason, mouse_move,
 };
 use taildesk_session::conexao::controlador::{EventoControlador, Sessao};
 
@@ -669,11 +669,12 @@ impl SessaoUi {
             }
         }
         let ativo = self.monitores.ativo();
-        // Monitor que nenhuma janela mostra não guarda imagem.
         let monitores = &self.monitores;
         let visto = |d: &u32| Some(*d) == ativo || monitores.destacado(*d);
         self.telas.retain(|d, _| visto(d));
-        self.ultimas.retain(|d, _| visto(d));
+        // A última imagem de cada monitor fica: ao voltar para ele, aparece na hora, enquanto o
+        // vídeo retoma.
+        self.ultimas.retain(|d, _| monitores.monitor(*d).is_some());
         if self.mostrado != ativo {
             self.mostrado = ativo;
             match ativo.and_then(|d| self.ultimas.get(&d)) {
@@ -957,7 +958,11 @@ impl SessaoUi {
                     }
                 }
                 Msg::VideoStopped(v) => {
-                    self.parar_video(v.display_id);
+                    // `BY_CONTROLLER` confirma um `StopVideo` nosso (a recepção já parou ao
+                    // mandar); se a pessoa já voltou a esse monitor, a recepção nova fica.
+                    if v.reason != VideoStopReason::ByController as i32 {
+                        self.parar_video(v.display_id);
+                    }
                     self.monitores.on_video_stopped(&v, &mut out);
                 }
                 Msg::ChatMessage(c) => self.chat_recebido(c.text),

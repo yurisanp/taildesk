@@ -42,6 +42,8 @@ Conclusões para o TailDesk:
 - Atalhos: `Ctrl+Alt+→/←` próximo/anterior, `Ctrl+Alt+1…9` direto (a confirmar com a decisão pendente de atalhos em `12`).
 - **Seguir o mouse** (desligado por padrão): quando o cursor do host cruza para outro monitor, a aba troca sozinha. Útil quando o host usa atalhos que movem janelas (Win+Shift+→).
 - No fio: só **um** stream ativo. Trocar = `StopVideo` do anterior + `StartVideo` do novo, com keyframe imediato. Meta: troca visível em < 300 ms em LAN.
+  - Implementado (12/2026): o `StopVideo` não fecha encoder nem captura. O host guarda o fluxo numa **reserva** por 30 s (no máximo 2 monitores; vence o mais antigo), pausado e recebendo um quadro a cada 500 ms; um `StartVideo` do mesmo monitor nesse tempo manda o `CodecSelected` com o mesmo `stream_id` e um quadro-chave na hora, mesmo com a tela parada. A captura só fecha quando não há fluxo saindo nem reserva. O controlador mostra a última imagem do monitor enquanto o vídeo retoma.
+  - `VideoStopped{BY_CONTROLLER}` é só a confirmação do `StopVideo`: o controlador não muda nada com ele (chegava depois de a pessoa voltar ao mesmo monitor e tirava a aba de uso). Só `DISPLAY_REMOVED`, `PORTAL_CLOSED` e `NO_PERMISSION` tornam a aba "não liberada"; `ENCODER_ERROR` passa a sessão para o principal e a aba continua clicável.
 - Enquanto o novo keyframe não chega, a janela mostra o último quadro do monitor (se houver) desfocado, em vez de preto.
 
 ### 2.2 Janelas separadas (simulação de multimonitor)

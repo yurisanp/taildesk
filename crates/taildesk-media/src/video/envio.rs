@@ -8,6 +8,11 @@
 //! O laço lento ([`crate::escada`]) pode baixar a resolução e o FPS a quente
 //! ([`EnvioVideo::ajustar_formato`]): a imagem é reduzida aqui, antes do encoder, que reabre no
 //! tamanho novo e começa com um quadro-chave.
+//!
+//! Um envio pode ficar **pausado** ([`EnvioVideo::pausar`]): guarda o quadro mais recente sem
+//! codificar nada, com o encoder aberto. Ao retomar ([`EnvioVideo::retomar`]), sai um
+//! quadro-chave na hora, do quadro guardado ou, sem quadro novo, do último que saiu. É o que deixa
+//! a troca de monitor no controlador instantânea (`13-multimonitor.md` §3).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -101,6 +106,10 @@ struct Pendente {
     bitrate: Option<u32>,
     /// Novo degrau do laço lento: altura máxima do lado menor (`0` = nativa) e FPS.
     formato: Option<(u32, f32)>,
+    /// Guarda os quadros sem codificar ([`EnvioVideo::pausar`]).
+    pausado: bool,
+    /// Ao retomar sem quadro novo, codifica de novo o último que saiu.
+    repetir: bool,
     parar: bool,
 }
 
@@ -154,7 +163,7 @@ impl EnvioVideo {
         }
         let linha = q.largura as usize * 4;
         let mut p = self.compartilhado.travar();
-        if p.novo {
+        if p.novo && !p.pausado {
             self.estatisticas.pulados.fetch_add(1, Ordering::Relaxed);
         }
         p.buf.resize(linha * q.altura as usize, 0);
@@ -172,6 +181,23 @@ impl EnvioVideo {
     /// O próximo quadro sai como quadro-chave (`RequestKeyframe`, `PictureLoss`).
     pub fn pedir_chave(&self) {
         self.compartilhado.travar().chave = true;
+    }
+
+    /// Para de codificar, sem fechar o encoder: [`Self::entregar`] continua guardando o quadro
+    /// mais recente (a captura pode entregar menos vezes, só para ele não envelhecer).
+    pub fn pausar(&self) {
+        self.compartilhado.travar().pausado = true;
+    }
+
+    /// Volta a codificar: o próximo quadro sai na hora, como quadro-chave, mesmo que a captura
+    /// não entregue nada novo (tela parada): aí sai de novo o último quadro.
+    pub fn retomar(&self) {
+        let mut p = self.compartilhado.travar();
+        p.pausado = false;
+        p.chave = true;
+        p.repetir = true;
+        drop(p);
+        self.compartilhado.cv.notify_one();
     }
 
     /// Novo alvo de taxa (seleção adaptativa); vale a partir do próximo quadro.
@@ -228,6 +254,8 @@ fn laco(
     let mut proximo = inicio;
     let mut frag = Fragmentador::novo(config.stream_id);
     let mut imagem = Vec::new();
+    // `imagem` tem o último quadro que saiu (para repetir ao retomar).
+    let mut tem_imagem = false;
     let mut au = Vec::new();
     let mut chave = true;
     let mut bps = 0u32;
@@ -239,10 +267,11 @@ fn laco(
                     return;
                 }
                 let agora = Instant::now();
-                if p.novo && agora >= proximo {
+                let pronto = !p.pausado && (p.novo || (p.repetir && tem_imagem));
+                if pronto && agora >= proximo {
                     break;
                 }
-                p = if p.novo {
+                p = if pronto {
                     c.cv.wait_timeout(p, proximo - agora)
                         .unwrap_or_else(PoisonError::into_inner)
                         .0
@@ -250,8 +279,12 @@ fn laco(
                     c.cv.wait(p).unwrap_or_else(PoisonError::into_inner)
                 };
             }
-            std::mem::swap(&mut p.buf, &mut imagem);
-            p.novo = false;
+            if p.novo {
+                std::mem::swap(&mut p.buf, &mut imagem);
+                p.novo = false;
+                tem_imagem = true;
+            }
+            p.repetir = false;
             chave |= std::mem::take(&mut p.chave);
             let formato = p.formato.take();
             if let Some((a, f)) = formato {

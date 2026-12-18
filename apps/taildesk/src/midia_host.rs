@@ -5,6 +5,12 @@
 //!
 //! A captura abre no primeiro `StartVideo` e cobre todos os monitores; os que ninguém pediu
 //! ficam pausados (`ativar(id, false)`). Soltar a [`MidiaApp`] (fim da sessão) para tudo.
+//!
+//! Troca de monitor rápida: o `StopVideo` não fecha o encoder nem a captura daquele monitor. O
+//! fluxo vai para a **reserva** ([`Reserva`]) por [`RESERVA`], pausado e recebendo um quadro a
+//! cada [`INTERVALO_RESERVA`]; um `StartVideo` do mesmo monitor nesse tempo o retoma na hora, com
+//! um quadro-chave do último quadro guardado. Sem isso, cada troca fechava e reabria a captura
+//! (o portal, no Wayland) e o encoder, e levava segundos.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -166,6 +172,13 @@ fn taxa_para(largura: u32, altura: u32, fps: f32) -> u32 {
 }
 /// Eventos de cursor esperando a task (posição descartável; forma é rara).
 const FILA_CURSOR: usize = 64;
+/// Quanto tempo um monitor que o controlador deixou de ver fica com encoder e captura abertos,
+/// para voltar a ele sem esperar.
+const RESERVA: Duration = Duration::from_secs(30);
+/// Monitores na reserva ao mesmo tempo (cada um segura um encoder; NVENC tem limite de sessões).
+const MAX_RESERVA: usize = 2;
+/// Um quadro a cada tanto vai para o fluxo na reserva, para ele voltar com uma imagem recente.
+const INTERVALO_RESERVA: Duration = Duration::from_millis(500);
 
 /// Cursor capturado, já normalizado (0..=65535 no monitor) e com a forma em RGBA.
 #[derive(Debug)]
@@ -372,11 +385,22 @@ impl Fluxo {
     }
 }
 
+/// Fluxo de um monitor que o controlador parou de ver, pausado para voltar rápido.
+#[derive(Debug)]
+struct Reserva {
+    fluxo: Fluxo,
+    stream_id: u8,
+    prefs: QualityPrefs,
+    desde: Instant,
+}
+
 /// O que a thread da captura enxerga.
 #[derive(Debug)]
 struct Compartilhado {
     /// Vídeo de cada monitor pedido (`display_id` → fluxo).
     fluxos: Mutex<HashMap<u32, Fluxo>>,
+    /// Monitores parados há pouco ([`RESERVA`]); nunca os mesmos de `fluxos`.
+    reserva: Mutex<HashMap<u32, Reserva>>,
     cursor: mpsc::Sender<CursorCapturado>,
     /// Último `ReceiverReport` do controlador e quando chegou.
     relato: Mutex<Option<(Instant, Relato)>>,
@@ -385,6 +409,10 @@ struct Compartilhado {
 impl Compartilhado {
     fn fluxos(&self) -> MutexGuard<'_, HashMap<u32, Fluxo>> {
         self.fluxos.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn reserva(&self) -> MutexGuard<'_, HashMap<u32, Reserva>> {
+        self.reserva.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -446,6 +474,8 @@ struct AoQuadro {
     compartilhado: Arc<Compartilhado>,
     /// Tamanho de cada monitor, para normalizar o cursor (o da última imagem vale mais).
     tamanhos: HashMap<u32, (u32, u32)>,
+    /// Quando cada monitor na reserva recebeu o último quadro.
+    na_reserva: HashMap<u32, Instant>,
 }
 
 impl AoQuadro {
@@ -453,14 +483,31 @@ impl AoQuadro {
         if let Some(img) = &q.imagem {
             self.tamanhos
                 .insert(q.display_id, (img.largura, img.altura));
-            if let Some(f) = self.compartilhado.fluxos().get(&q.display_id) {
-                f.envio.entregar(&QuadroRgb {
-                    largura: img.largura,
-                    altura: img.altura,
-                    stride: img.stride,
-                    ordem: ordem(img.formato),
-                    dados: img.dados,
-                });
+            let quadro = QuadroRgb {
+                largura: img.largura,
+                altura: img.altura,
+                stride: img.stride,
+                ordem: ordem(img.formato),
+                dados: img.dados,
+            };
+            let saindo = match self.compartilhado.fluxos().get(&q.display_id) {
+                Some(f) => {
+                    f.envio.entregar(&quadro);
+                    true
+                }
+                None => false,
+            };
+            if !saindo {
+                // Na reserva: só de vez em quando, para voltar com uma imagem recente.
+                let agora = Instant::now();
+                let vez = self
+                    .na_reserva
+                    .get(&q.display_id)
+                    .is_none_or(|t| agora.duration_since(*t) >= INTERVALO_RESERVA);
+                if vez && let Some(r) = self.compartilhado.reserva().get(&q.display_id) {
+                    r.fluxo.envio.entregar(&quadro);
+                    self.na_reserva.insert(q.display_id, agora);
+                }
             }
         }
         let Some(c) = &q.cursor else { return };
@@ -672,6 +719,8 @@ enum Mudanca {
     /// O compositor encerrou o stream deste monitor (Wayland: monitor desligado).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     StreamFechou(u32),
+    /// Um fluxo da reserva passou de [`RESERVA`].
+    ReservaVenceu,
 }
 
 /// De quanto em quanto tempo o host confere a lista de monitores (Windows e X11).
@@ -698,6 +747,51 @@ async fn vigiar_monitores(mut atual: Vec<DisplayInfo>, tx: mpsc::UnboundedSender
         if tx.send(Mudanca::Monitores(lista)).is_err() {
             return;
         }
+    }
+}
+
+/// Solta um envio fora da thread da rede (espera a thread do encode terminar o quadro atual).
+async fn soltar(envio: EnvioVideo) {
+    let _ = tokio::task::spawn_blocking(move || drop(envio)).await;
+}
+
+/// Preferências do seletor que mudam a quente (tudo menos o codec).
+fn aplicar_prefs(f: &mut Fluxo, prefs: &QualityPrefs) {
+    f.modo = modo(prefs);
+    f.fps_usuario = fps_pedido(prefs, f.fps);
+    f.taxa_usuario = taxa_pedida(prefs);
+    f.preferir(Instant::now());
+    let alvo = f.teto_desejado().unwrap_or(BITRATE_BPS);
+    // O teto muda na hora; o próximo passo do controle de taxa aplica o fator.
+    f.teto_bps = alvo;
+    f.envio.ajustar_bitrate(alvo);
+    f.bitrate_bps = alvo;
+}
+
+fn codec_selecionado(
+    m: &DisplayInfo,
+    stream_id: u8,
+    codec: CodecVideo,
+    fps: f32,
+    bitrate_bps: u32,
+) -> CodecSelected {
+    CodecSelected {
+        display_id: m.id,
+        stream_id: stream_id.into(),
+        codec: codec_proto(codec).into(),
+        profile: 0,
+        chroma444: false,
+        width: m.width,
+        height: m.height,
+        fps_target: fps as u32,
+        bitrate_kbps: bitrate_bps / 1000,
+        // BT.709, faixa limitada (o que o openh264 produz).
+        color: Some(ColorInfo {
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+            full_range: false,
+        }),
     }
 }
 
@@ -780,6 +874,7 @@ impl MidiaApp {
         let tarefa_cursor = tokio::spawn(cursor(canal.clone(), rx));
         let compartilhado = Arc::new(Compartilhado {
             fluxos: Mutex::new(HashMap::new()),
+            reserva: Mutex::new(HashMap::new()),
             cursor: tx,
             relato: Mutex::new(None),
         });
@@ -824,6 +919,7 @@ impl MidiaApp {
                 .iter()
                 .map(|m| (m.id, (m.width, m.height)))
                 .collect(),
+            na_reserva: HashMap::new(),
         }
     }
 
@@ -936,6 +1032,16 @@ impl MidiaApp {
                 .erro(ErrorCode::TooManyStreams, id, String::new())
                 .await;
         }
+        let guardado = self.compartilhado.reserva().remove(&id);
+        if let Some(r) = guardado {
+            // Mesmo codec pedido (ou o automático, que caiu no que já saía): volta sem reabrir.
+            let mesmo = r.prefs.codec == prefs.codec
+                || codec_video(prefs.codec).is_some_and(|c| c == r.fluxo.codec);
+            if mesmo && self.captura.is_some() {
+                return self.retomar(&m, r, prefs).await;
+            }
+            soltar(r.fluxo.envio).await;
+        }
         if self.captura.is_none() {
             match self.abrir_captura().await {
                 Ok(c) => {
@@ -959,10 +1065,111 @@ impl MidiaApp {
         }
     }
 
+    /// Volta com um fluxo da reserva: mesmo encoder e `stream_id`, `CodecSelected` de novo e um
+    /// quadro-chave na hora.
+    async fn retomar(&mut self, m: &DisplayInfo, r: Reserva, prefs: QualityPrefs) {
+        let id = m.id;
+        let Reserva {
+            mut fluxo,
+            stream_id,
+            ..
+        } = r;
+        fluxo.prioridade = self
+            .prioridades
+            .get(&id)
+            .copied()
+            .unwrap_or(Priority::Focused);
+        aplicar_prefs(&mut fluxo, &prefs);
+        self.canal
+            .enviar(Msg::CodecSelected(codec_selecionado(
+                m,
+                stream_id,
+                fluxo.codec,
+                fluxo.fps,
+                fluxo.bitrate_bps,
+            )))
+            .await;
+        self.pedidos.insert(id, prefs);
+        self.stream_id.insert(id, stream_id);
+        fluxo.envio.retomar();
+        self.compartilhado.fluxos().insert(id, fluxo);
+        if let Some(c) = &self.captura {
+            c.ativar(id, true);
+        }
+    }
+
+    /// Guarda o fluxo parado de `id` na reserva; se passar de [`MAX_RESERVA`], o mais antigo sai.
+    async fn reservar(&mut self, id: u32, fluxo: Fluxo, stream_id: u8, prefs: QualityPrefs) {
+        fluxo.envio.pausar();
+        self.compartilhado.reserva().insert(
+            id,
+            Reserva {
+                fluxo,
+                stream_id,
+                prefs,
+                desde: Instant::now(),
+            },
+        );
+        while self.compartilhado.reserva().len() > MAX_RESERVA {
+            self.soltar_reserva_antiga().await;
+        }
+    }
+
+    /// Fecha o fluxo mais antigo da reserva (e pausa a captura dele). `false` se estava vazia.
+    async fn soltar_reserva_antiga(&mut self) -> bool {
+        let antigo = {
+            let mut r = self.compartilhado.reserva();
+            let id = r.iter().min_by_key(|(_, x)| x.desde).map(|(&id, _)| id);
+            id.and_then(|id| r.remove(&id).map(|x| (id, x)))
+        };
+        let Some((id, r)) = antigo else {
+            return false;
+        };
+        if let Some(c) = &self.captura {
+            c.ativar(id, false);
+        }
+        soltar(r.fluxo.envio).await;
+        true
+    }
+
+    /// Quando o fluxo mais antigo da reserva vence.
+    fn reserva_vence(&self) -> Option<Instant> {
+        self.compartilhado
+            .reserva()
+            .values()
+            .map(|r| r.desde + RESERVA)
+            .min()
+    }
+
+    /// Fecha os fluxos vencidos da reserva e, sem nenhum monitor saindo nem guardado, a captura.
+    async fn limpar_reserva(&mut self) {
+        let agora = Instant::now();
+        while self.reserva_vence().is_some_and(|v| v <= agora) {
+            self.soltar_reserva_antiga().await;
+        }
+        self.fechar_captura_ociosa().await;
+    }
+
+    /// Sem ninguém vendo nem reserva, a captura fecha (DXGI e PipeWire custam mesmo pausados).
+    async fn fechar_captura_ociosa(&mut self) {
+        if self.compartilhado.fluxos().is_empty()
+            && self.compartilhado.reserva().is_empty()
+            && let Some(c) = self.captura.take()
+        {
+            let _ = tokio::task::spawn_blocking(move || drop(c)).await;
+        }
+    }
+
     /// Abre o encoder e o envio de um monitor e manda o `CodecSelected`. `false` = não abriu (o
     /// controlador já recebeu o `VideoStopped`).
     async fn abrir_fluxo(&mut self, m: &DisplayInfo, prefs: QualityPrefs) -> bool {
         let id = m.id;
+        // Encoder novo: a reserva não pode tomar o lugar dele (NVENC tem limite de sessões).
+        while self.compartilhado.fluxos().len() + self.compartilhado.reserva().len() >= MAX_FLUXOS {
+            if !self.soltar_reserva_antiga().await {
+                break;
+            }
+        }
         // O codec escolhido, se houver; senão o melhor que o controlador decodifica, hardware
         // primeiro (NVENC, VA-API) e o openh264 por último. O probe codifica um quadro.
         let aceitos = codecs_aceitos(&self.canal.decode_caps);
@@ -1070,24 +1277,13 @@ impl MidiaApp {
         self.proximo_stream = (self.proximo_stream + 1) % AUDIO_STREAM_MIN;
         // O `CodecSelected` vai antes dos datagramas, para o controlador já ter a recepção.
         self.canal
-            .enviar(Msg::CodecSelected(CodecSelected {
-                display_id: id,
-                stream_id: stream_id.into(),
-                codec: codec_proto(codec).into(),
-                profile: 0,
-                chroma444: false,
-                width: m.width,
-                height: m.height,
-                fps_target: fps as u32,
-                bitrate_kbps: bitrate_bps / 1000,
-                // BT.709, faixa limitada (o que o openh264 produz).
-                color: Some(ColorInfo {
-                    primaries: 1,
-                    transfer: 1,
-                    matrix: 1,
-                    full_range: false,
-                }),
-            }))
+            .enviar(Msg::CodecSelected(codec_selecionado(
+                m,
+                stream_id,
+                codec,
+                fps,
+                bitrate_bps,
+            )))
             .await;
         self.stream_id.insert(id, stream_id);
         self.compartilhado.fluxos().insert(id, fluxo);
@@ -1125,39 +1321,28 @@ impl MidiaApp {
             return;
         }
         if let Some(f) = self.compartilhado.fluxos().get_mut(&id) {
-            f.modo = modo(&prefs);
-            f.fps_usuario = fps_pedido(&prefs, f.fps);
-            f.taxa_usuario = taxa_pedida(&prefs);
-            f.preferir(Instant::now());
-            let alvo = f.teto_desejado().unwrap_or(BITRATE_BPS);
-            // O teto muda na hora; o próximo passo do controle de taxa aplica o fator.
-            f.teto_bps = alvo;
-            f.envio.ajustar_bitrate(alvo);
-            f.bitrate_bps = alvo;
+            aplicar_prefs(f, &prefs);
         }
     }
 
+    /// `StopVideo`: o fluxo vai para a reserva (encoder e captura abertos, sem enviar nada), para
+    /// o controlador poder voltar a este monitor na hora.
     async fn parar(&mut self, display_id: u32) {
-        let envio = self
-            .compartilhado
-            .fluxos()
-            .remove(&display_id)
-            .map(|f| f.envio);
-        self.stream_id.remove(&display_id);
-        self.pedidos.remove(&display_id);
+        let fluxo = self.compartilhado.fluxos().remove(&display_id);
+        let stream_id = self.stream_id.remove(&display_id);
+        let prefs = self.pedidos.remove(&display_id).unwrap_or_default();
         self.prioridades.remove(&display_id);
-        if let Some(c) = &self.captura {
-            c.ativar(display_id, false);
-        }
-        if let Some(e) = envio {
-            // Soltar espera a thread do encode terminar o quadro atual.
-            let _ = tokio::task::spawn_blocking(move || drop(e)).await;
-        }
-        // Sem ninguém vendo, a captura fecha (DXGI e PipeWire custam mesmo pausados).
-        if self.compartilhado.fluxos().is_empty()
-            && let Some(c) = self.captura.take()
-        {
-            let _ = tokio::task::spawn_blocking(move || drop(c)).await;
+        match (fluxo, stream_id) {
+            (Some(f), Some(s)) => self.reservar(display_id, f, s, prefs).await,
+            (f, _) => {
+                if let Some(c) = &self.captura {
+                    c.ativar(display_id, false);
+                }
+                if let Some(f) = f {
+                    soltar(f.envio).await;
+                }
+                self.fechar_captura_ociosa().await;
+            }
         }
         self.parou(display_id, VideoStopReason::ByController).await;
     }
@@ -1176,6 +1361,10 @@ impl MidiaApp {
 
     /// Para o vídeo de um monitor que sumiu, sem esperar o controlador pedir.
     async fn monitor_saiu(&mut self, display_id: u32) {
+        let guardado = self.compartilhado.reserva().remove(&display_id);
+        if let Some(r) = guardado {
+            soltar(r.fluxo.envio).await;
+        }
         let envio = self
             .compartilhado
             .fluxos()
@@ -1213,11 +1402,12 @@ impl MidiaApp {
             let _ = tokio::task::spawn_blocking(move || drop(c)).await;
         }
         let saindo: Vec<u32> = self.compartilhado.fluxos().keys().copied().collect();
-        if !saindo.is_empty() {
+        let guardados: Vec<u32> = self.compartilhado.reserva().keys().copied().collect();
+        if !saindo.is_empty() || !guardados.is_empty() {
             match self.abrir_captura().await {
                 Ok(c) => {
                     for m in &self.monitores {
-                        c.ativar(m.id, saindo.contains(&m.id));
+                        c.ativar(m.id, saindo.contains(&m.id) || guardados.contains(&m.id));
                     }
                     self.captura = Some(c);
                     for id in &saindo {
@@ -1226,7 +1416,7 @@ impl MidiaApp {
                 }
                 Err(e) => {
                     eprintln!("taildesk: captura: {e}");
-                    for id in saindo {
+                    for id in saindo.into_iter().chain(guardados) {
                         self.monitor_saiu(id).await;
                     }
                 }
@@ -1350,8 +1540,19 @@ impl Midia for MidiaApp {
     }
 
     async fn evento(&mut self) {
-        // Seguro de cancelar: `recv` é, e guardar o que chegou não espera nada.
-        match self.mudancas.recv().await {
+        // Seguro de cancelar: `recv` e `sleep_until` são, e guardar o que chegou não espera nada.
+        let vence = self.reserva_vence();
+        let dormir = async move {
+            match vence {
+                Some(v) => tokio::time::sleep_until(v.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+        let m = tokio::select! {
+            m = self.mudancas.recv() => m,
+            () = dormir => Some(Mudanca::ReservaVenceu),
+        };
+        match m {
             Some(m) => self.pendentes.push(m),
             None => std::future::pending().await,
         }
@@ -1362,6 +1563,7 @@ impl Midia for MidiaApp {
             match m {
                 Mudanca::Monitores(lista) => self.monitores_mudaram(lista).await,
                 Mudanca::StreamFechou(id) => self.stream_fechou(id).await,
+                Mudanca::ReservaVenceu => self.limpar_reserva().await,
             }
         }
     }
@@ -1373,6 +1575,7 @@ impl Drop for MidiaApp {
         self.captura = None;
         self.som = None;
         self.compartilhado.fluxos().clear();
+        self.compartilhado.reserva().clear();
         self.tarefa_cursor.abort();
         self.tarefa_stats.abort();
         self.tarefa_taxa.abort();
@@ -1577,7 +1780,7 @@ mod tests {
         assert_eq!(st.display_id, 3);
         assert!(!st.encoder.is_empty());
 
-        // Parar confirma com `VideoStopped` e solta a captura.
+        // Parar confirma com `VideoStopped`; o fluxo fica na reserva, com a captura aberta.
         midia
             .mensagem(&Msg::StopVideo(StopVideo { display_id: 3 }))
             .await;
@@ -1586,6 +1789,42 @@ mod tests {
             unreachable!()
         };
         assert_eq!(v.display_id, 3);
+        assert!(midia.captura.is_some());
+        assert!(midia.compartilhado.reserva().contains_key(&3));
+        let vence = midia.reserva_vence().unwrap();
+        assert!(vence > Instant::now() + RESERVA - Duration::from_secs(5));
+
+        // Voltar ao mesmo monitor retoma o mesmo fluxo: mesmo `stream_id`, quadro-chave na hora.
+        let antes = decodificados.load(Ordering::Relaxed);
+        midia
+            .mensagem(&Msg::StartVideo(StartVideo {
+                display_id: 3,
+                ..StartVideo::default()
+            }))
+            .await;
+        let Msg::CodecSelected(c2) = proxima(&mut rx, |m| matches!(m, Msg::CodecSelected(_))).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(c2.stream_id, c.stream_id);
+        assert!(midia.compartilhado.reserva().is_empty());
+        for _ in 0..200 {
+            if decodificados.load(Ordering::Relaxed) > antes {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(decodificados.load(Ordering::Relaxed) > antes);
+
+        // Vencida a reserva, o fluxo e a captura fecham.
+        midia
+            .mensagem(&Msg::StopVideo(StopVideo { display_id: 3 }))
+            .await;
+        for r in midia.compartilhado.reserva().values_mut() {
+            r.desde -= RESERVA;
+        }
+        midia.limpar_reserva().await;
+        assert!(midia.compartilhado.reserva().is_empty());
         assert!(midia.captura.is_none());
         drop(midia);
         leitor.abort();
