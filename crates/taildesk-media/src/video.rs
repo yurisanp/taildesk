@@ -219,4 +219,79 @@ mod tests {
         t.dedup();
         assert_eq!(t, [(320, 192), (160, 96), (320, 192)]);
     }
+
+    /// Pausado não codifica nada; ao retomar sai um quadro-chave na hora, mesmo sem quadro
+    /// novo da captura (troca de monitor com a tela parada).
+    #[test]
+    fn pausado_guarda_e_retomar_manda_chave_na_hora() {
+        let decodificados = Arc::new(AtomicU64::new(0));
+        let rx = RecepcaoVideo::iniciar(
+            1,
+            0,
+            Box::new(DecoderOpenH264::novo().unwrap()),
+            Box::new({
+                let d = decodificados.clone();
+                move |_, _| {
+                    d.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let rx = Arc::new(Mutex::new(rx));
+        let envio = EnvioVideo::iniciar(
+            ConfigEnvio {
+                stream_id: 0,
+                fps_max: 1000.0,
+                viewport: None,
+            },
+            Box::new(
+                EncoderOpenH264::novo(ConfigEncoder {
+                    bitrate_bps: 4_000_000,
+                    fps_max: 60.0,
+                })
+                .unwrap(),
+            ),
+            Box::new(Loopback {
+                rx: rx.clone(),
+                n: 0,
+                perder: Vec::new(),
+            }),
+        )
+        .unwrap();
+        let (l, a) = (320u32, 192u32);
+        let img: Vec<u8> = (0..l * a * 4).map(|i| (i % 251) as u8).collect();
+        let quadro = QuadroRgb {
+            largura: l,
+            altura: a,
+            stride: l as usize * 4,
+            ordem: OrdemRgb::Bgrx,
+            dados: &img,
+        };
+        let e = envio.estatisticas();
+        let quadros = || e.quadros.load(Ordering::Relaxed);
+        let chaves = || e.chaves.load(Ordering::Relaxed);
+        envio.entregar(&quadro);
+        assert!(esperar(|| quadros() == 1));
+        envio.pausar();
+        for _ in 0..3 {
+            envio.entregar(&quadro);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(quadros(), 1, "pausado não codifica");
+        assert_eq!(e.pulados.load(Ordering::Relaxed), 0);
+        // O guardado sai como chave ao retomar.
+        envio.retomar();
+        assert!(esperar(|| quadros() == 2));
+        assert_eq!(chaves(), 2);
+        // Sem quadro novo: repete o último, também como chave.
+        envio.pausar();
+        envio.retomar();
+        assert!(esperar(|| quadros() == 3));
+        assert_eq!(chaves(), 3);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(quadros(), 3, "repete uma vez só");
+        drop(envio);
+        assert!(esperar(|| decodificados.load(Ordering::Relaxed) == 3));
+    }
 }
